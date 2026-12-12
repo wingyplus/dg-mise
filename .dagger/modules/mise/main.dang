@@ -1,0 +1,113 @@
+"""
+A Dagger toolchain for mise (https://mise.jdx.dev): install the tools declared
+in the workspace's mise configuration, then run mise tasks.
+
+Install it in a workspace and `dagger check` runs the `check` mise task:
+
+```toml
+[modules.mise]
+source = "github.com/wingyplus/dg-mise/.dagger/modules/mise"
+
+[modules.mise.settings]
+task = "check"
+```
+"""
+type Mise {
+  """
+  The mise task run by the check.
+  """
+  task: String! = "check"
+
+  """
+  Extra arguments passed to the task run by the check.
+  """
+  args: [String!]! = []
+
+  """
+  Install the tools declared in the mise configuration before running a task.
+  When false, the tools must already be in the base container: mise does not
+  install missing tools on its own either.
+  """
+  install: Boolean! = true
+
+  """
+  Directory, relative to the workspace root, that mise runs in.
+  """
+  dir: String! = "."
+
+  """
+  Patterns of workspace files left out of the sandbox.
+  """
+  exclude: [String!]! = []
+
+  """
+  Base container. It must have mise and a shell on its PATH.
+  """
+  base: Container! = container.from("jdxcode/mise:2026.12.6-debian")
+
+  """
+  Where the workspace is mounted in the sandbox.
+  """
+  let root: String! = "/work"
+
+  """
+  Where mise keeps installed tools when install is true: a cache volume, so a
+  tool is installed once and its postinstall hooks run only then, as on a
+  developer machine.
+  """
+  let dataDir: String! = "/var/lib/mise"
+
+  """
+  The workspace files mounted in the sandbox.
+  """
+  pub source(ws: Workspace!): Directory! {
+    ws.directory("/", exclude: exclude)
+  }
+
+  """
+  A container with the workspace mounted and the configured tools installed.
+
+  mise trusts the workspace's configuration. Tools are installed with the whole
+  workspace in place, so postinstall hooks can read project files. When install
+  is false, mise installs nothing and uses only the tools in the base container.
+  """
+  pub sandbox(ws: Workspace!): Container! {
+    let ctr = base
+      .withEnvVariable("CI", "true")
+      .withEnvVariable("MISE_YES", "1")
+      .withEnvVariable("MISE_TRUSTED_CONFIG_PATHS", root)
+      .withEnvVariable("MISE_CACHE_DIR", "/var/cache/mise")
+      .withMountedCache("/var/cache/mise", cacheVolume("mise-cache"))
+      .withMountedDirectory(root, source(ws))
+      .withWorkdir(root + "/" + dir)
+    if (install) {
+      # Key the tools by platform: binaries for one do not run on another.
+      let platform = toString(ctr.platform)
+      ctr
+        .withEnvVariable("MISE_DATA_DIR", dataDir)
+        .withMountedCache(dataDir, cacheVolume("mise-data-" + platform))
+        .withEnvVariable("PATH", dataDir + '/shims:${PATH}', expand: true)
+        .withExec(["mise", "install"])
+    } else {
+      ctr
+        .withEnvVariable("MISE_TASK_RUN_AUTO_INSTALL", "false")
+        .withEnvVariable("MISE_EXEC_AUTO_INSTALL", "false")
+        .withEnvVariable("MISE_NOT_FOUND_AUTO_INSTALL", "false")
+    }
+  }
+
+  """
+  Run a mise task in the sandbox.
+  """
+  pub run(ws: Workspace!, name: String!, args: [String!]! = []): Container! {
+    sandbox(ws).withExec(["mise", "run", name] + args)
+  }
+
+  """
+  Run the configured mise task (`check` by default).
+  """
+  pub check(ws: Workspace!): Void @check {
+    run(ws, task, args).sync
+    null
+  }
+}

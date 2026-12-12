@@ -1,0 +1,24 @@
+[modules.dang-sdk]
+source = "github.com/dagger/dang-sdk"
+
+[sdks.dang]
+module = "dang-sdk"
+
+# The toolchain itself. This repository has no mise configuration of its own,
+# so its check is skipped here; mise-test exercises it against fixtures.
+[modules.mise]
+source = ".dagger/modules/mise"
+check.skip = ["check"]
+
+# Tests for the mise toolchain: `dagger check` runs them.
+[modules.mise-test]
+source = ".dagger/modules/mise-test"
+
+[sdks.dang.scopes.".dagger/modules/mise"]
+is-module = true
+name = "mise"
+
+[sdks.dang.scopes.".dagger/modules/mise-test"]
+is-module = true
+name = "mise-test"
+clients = ["./.dagger/modules/mise"]

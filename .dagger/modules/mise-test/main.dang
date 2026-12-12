@@ -1,0 +1,283 @@
+"""
+Tests for the mise toolchain.
+
+Each check builds a fixture workspace from an in-memory directory and calls the
+mise module on it, the way `dagger check` calls a toolchain on the user's
+workspace.
+"""
+type MiseTest {
+  """
+  A workspace made of the given mise.toml.
+  """
+  let project(config: String!): Workspace! {
+    directory.withNewFile("mise.toml", config).asWorkspace
+  }
+
+  """
+  Whether the mise check passes on the workspace. Clients see a module's check
+  as a deferred Check; reading pass runs it the way `dagger check` does.
+  """
+  let passes(m: Mise!, ws: Workspace!): Boolean! {
+    m.check(ws).pass
+  }
+
+  """
+  The error a task fails with, or an empty string when it succeeds.
+  """
+  let runError(m: Mise!, ws: Workspace!, name: String!): String! {
+    let result = m.run(ws, name).stdout rescue { err: Error! => "failed: " + err.message }
+    if (result.hasPrefix("failed: ")) { result.trimPrefix("failed: ") } else { "" }
+  }
+
+  """
+  Fail the current check when a condition is false.
+  """
+  let assert(condition: Boolean!, message: String!): Void {
+    if (condition == false) {
+      raise message
+    }
+    null
+  }
+
+  """
+  `check` runs the mise task named check by default.
+  """
+  pub defaultTaskCheck: Void @check {
+    let passing = project(
+      ```toml
+      [tasks.check]
+      run = "echo checked"
+      ```,
+    )
+    assert(passes(mise, passing), "a passing check task should pass the check: " + runError(mise, passing, "check"))
+
+    let failing = project(
+      ```toml
+      [tasks.check]
+      run = "exit 3"
+      ```,
+    )
+    assert(!passes(mise, failing), "a failing check task should fail the check")
+    let err = runError(mise, failing, "check")
+    assert(err.contains("exit code: 3"), "the task's exit code should be reported: " + err)
+  }
+
+  """
+  The task setting picks another task for `check`.
+  """
+  pub customTaskCheck: Void @check {
+    let ws = project(
+      ```toml
+      [tasks.check]
+      run = "exit 1"
+
+      [tasks.lint]
+      run = "echo linted"
+      ```,
+    )
+    assert(passes(mise(task: "lint"), ws), "the configured task should run instead of check")
+    assert(!passes(mise, ws), "the check task should still run by default")
+  }
+
+  """
+  The args setting is passed to the task.
+  """
+  pub taskArgsCheck: Void @check {
+    # mise appends a task's args to its run command: `test hello = hello`.
+    let ws = project(
+      ```toml
+      [tasks.check]
+      run = "test hello ="
+      ```,
+    )
+    assert(passes(mise(args: ["hello"]), ws), "args should be passed to the task")
+    assert(!passes(mise(args: ["bye"]), ws), "the task should see the args it was given")
+
+    let greeting = mise
+      .run(project(
+        ```toml
+        [tasks.greet]
+        run = "echo hello"
+        ```,
+      ), "greet", ["world"])
+      .stdout
+    assert(greeting.contains("hello world"), "run should pass its args to the task: " + greeting)
+  }
+
+  """
+  Tools declared in mise.toml are installed before the task runs.
+  """
+  pub installToolsCheck: Void @check {
+    let out = mise
+      .run(project(
+        ```toml
+        [tools]
+        jq = "1.7.1"
+
+        [tasks.version]
+        run = "jq --version"
+        ```,
+      ), "version")
+      .stdout
+    assert(out.contains("jq-1.7.1"), "the task should use the jq version from mise.toml: " + out)
+  }
+
+  """
+  Tools declared in .tool-versions are installed too.
+  """
+  pub toolVersionsCheck: Void @check {
+    let ws = directory
+      .withNewFile(".tool-versions", "jq 1.7.1\n")
+      .withNewFile(
+        "mise.toml",
+        ```toml
+        [tasks.check]
+        run = 'jq --version | grep -x jq-1.7.1'
+        ```,
+      )
+      .asWorkspace
+    assert(passes(mise, ws), "the tool from .tool-versions should be installed: " + runError(mise, ws, "check"))
+  }
+
+  """
+  Postinstall hooks run with the whole workspace in place, so they can read
+  project files. The [hooks] postinstall hook runs on every install, unlike a
+  tool's own hook, which runs only when that tool is first installed.
+  """
+  pub postinstallHookCheck: Void @check {
+    let ws = directory
+      .withNewFile("data.txt", "data\n")
+      .withNewFile(
+        "mise.toml",
+        ```toml
+        [tools]
+        jq = { version = "1.7.1", postinstall = "test -f data.txt" }
+
+        [hooks]
+        postinstall = "grep -qx data data.txt && echo hooked"
+
+        [tasks.check]
+        run = "jq --version"
+        ```,
+      )
+      .asWorkspace
+    assert(passes(mise, ws), "a postinstall hook should see the workspace files: " + runError(mise, ws, "check"))
+
+    let out = mise.sandbox(ws).stdout + mise.sandbox(ws).stderr
+    assert(out.contains("hooked"), "the postinstall hook should run: " + out)
+  }
+
+  """
+  With install disabled, mise neither installs the tools up front nor when the
+  task runs.
+  """
+  pub installDisabledCheck: Void @check {
+    let ws = project(
+      ```toml
+      [tools]
+      jq = "1.7.1"
+
+      [tasks.check]
+      run = "jq --version"
+      ```,
+    )
+    assert(!passes(mise(install: false), ws), "a tool that is not installed should not be available")
+
+    let installed = mise(install: false)
+      .sandbox(ws)
+      .withExec(["sh", "-c", "mise ls --installed --json"])
+      .stdout
+    assert(!installed.contains("1.7.1"), "no tool should be installed: " + installed)
+  }
+
+  """
+  Tasks defined as files under mise-tasks/ run as well.
+  """
+  pub fileTaskCheck: Void @check {
+    let ws = directory
+      .withNewFile(
+        "mise-tasks/check",
+        ```sh
+        #!/usr/bin/env bash
+        #MISE description="A file task"
+        set -eu
+        test -f data.txt
+        ```,
+        permissions: 493,
+      )
+      .withNewFile("data.txt", "data\n")
+      .asWorkspace
+    assert(passes(mise, ws), "a file task should run: " + runError(mise, ws, "check"))
+  }
+
+  """
+  The task sees the whole workspace, not just the mise configuration.
+  """
+  pub workspaceFilesCheck: Void @check {
+    let ws = directory
+      .withNewFile("src/hello.txt", "hello\n")
+      .withNewFile(
+        "mise.toml",
+        ```toml
+        [tasks.check]
+        run = "grep -qx hello src/hello.txt"
+        ```,
+      )
+      .asWorkspace
+    assert(passes(mise, ws), "the task should see the workspace files: " + runError(mise, ws, "check"))
+  }
+
+  """
+  The exclude setting leaves files out of the sandbox.
+  """
+  pub excludeCheck: Void @check {
+    let ws = directory
+      .withNewFile("secret.txt", "secret\n")
+      .withNewFile(
+        "mise.toml",
+        ```toml
+        [tasks.check]
+        run = "test ! -e secret.txt"
+        ```,
+      )
+      .asWorkspace
+    assert(passes(mise(exclude: ["secret.txt"]), ws), "an excluded file should not be in the sandbox")
+    assert(!passes(mise, ws), "a file that is not excluded should be in the sandbox")
+  }
+
+  """
+  The dir setting runs mise in a subdirectory of the workspace, with the
+  configuration found there.
+  """
+  pub subdirectoryCheck: Void @check {
+    let ws = directory
+      .withNewFile(
+        "app/mise.toml",
+        ```toml
+        [tools]
+        jq = "1.7.1"
+
+        [tasks.check]
+        run = 'test "$(basename "$PWD")" = app && jq --version'
+        ```,
+      )
+      .asWorkspace
+    assert(passes(mise(dir: "app"), ws), "mise should run in the configured directory: " + runError(mise(dir: "app"), ws, "check"))
+  }
+
+  """
+  A workspace without the task fails the check instead of passing silently.
+  """
+  pub missingTaskCheck: Void @check {
+    let noTask = project(
+      ```toml
+      [tasks.lint]
+      run = "echo linted"
+      ```,
+    )
+    assert(!passes(mise, noTask), "a missing check task should fail the check")
+
+    let noConfig = directory.withNewFile("README.md", "hi\n").asWorkspace
+    assert(!passes(mise, noConfig), "a workspace without mise configuration should fail the check")
+  }
+}
