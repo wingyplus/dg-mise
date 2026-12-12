@@ -163,7 +163,8 @@ type MiseTest {
       .asWorkspace
     assert(passes(mise, ws), "a postinstall hook should see the workspace files: " + runError(mise, ws, "check"))
 
-    let out = mise.sandbox(ws).stdout + mise.sandbox(ws).stderr
+    let sandbox = mise.sandbox(ws)
+    let out = sandbox.stdout + sandbox.stderr
     assert(out.contains("hooked"), "the postinstall hook should run: " + out)
   }
 
@@ -185,9 +186,33 @@ type MiseTest {
 
     let installed = mise(install: false)
       .sandbox(ws)
-      .withExec(["sh", "-c", "mise ls --installed --json"])
+      .withExec(["mise", "ls", "--installed", "--json"])
       .stdout
     assert(!installed.contains("1.7.1"), "no tool should be installed: " + installed)
+  }
+
+  """
+  mise is installed into a given base container, and the version setting picks
+  which mise.
+  """
+  pub customBaseCheck: Void @check {
+    let alpine = container
+      .from("alpine:3.22.1")
+      .withExec(["apk", "add", "--no-cache", "jq"])
+    let m = mise(base: alpine, version: "2026.12.5", install: false)
+
+    let release = m.runtime.withExec(["cat", "/etc/alpine-release"]).stdout
+    assert(release.hasPrefix("3.22"), "the given base container should be used: " + release)
+    let version = m.runtime.withExec(["mise", "--version"]).stdout
+    assert(version.hasPrefix("2026.12.5 "), "the configured mise version should be installed: " + version)
+
+    let ws = project(
+      ```toml
+      [tasks.check]
+      run = "jq --version"
+      ```,
+    )
+    assert(passes(m, ws), "a task should use the base container's tools: " + runError(m, ws, "check"))
   }
 
   """

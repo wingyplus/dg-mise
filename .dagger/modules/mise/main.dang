@@ -41,9 +41,15 @@ type Mise {
   exclude: [String!]! = []
 
   """
-  Base container. It must have mise and a shell on its PATH.
+  The mise version installed in the base container.
   """
-  base: Container! = container.from("jdxcode/mise:2026.12.6-debian")
+  version: String! = "2026.12.6"
+
+  """
+  Base container that mise is installed into. It must have a shell, and flock
+  when install is true. Defaults to Debian.
+  """
+  base: Container
 
   """
   Where the workspace is mounted in the sandbox.
@@ -51,11 +57,35 @@ type Mise {
   let root: String! = "/work"
 
   """
-  Where mise keeps installed tools when install is true: a cache volume, so a
-  tool is installed once and its postinstall hooks run only then, as on a
-  developer machine.
+  Where mise keeps installed tools when install is true. It is a cache volume,
+  so each tool version is installed, and its own postinstall hook run, once.
   """
   let dataDir: String! = "/var/lib/mise"
+
+  """
+  The default base container: Debian with the tools mise backends commonly need.
+  """
+  let debian: Container! {
+    container
+      .from("debian:13-slim")
+      .withEnvVariable("DEBIAN_FRONTEND", "noninteractive")
+      .withExec([
+        "sh",
+        "-c",
+        "apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git xz-utils unzip bzip2 gnupg && rm -rf /var/lib/apt/lists/*",
+      ])
+  }
+
+  """
+  The base container with mise installed.
+  """
+  pub runtime: Container! {
+    let ctr = if (base == null) { debian } else { base }
+    ctr.withFile(
+      "/usr/local/bin/mise",
+      container.from("jdxcode/mise:" + version).file("/usr/local/bin/mise"),
+    )
+  }
 
   """
   The workspace files mounted in the sandbox.
@@ -72,7 +102,7 @@ type Mise {
   is false, mise installs nothing and uses only the tools in the base container.
   """
   pub sandbox(ws: Workspace!): Container! {
-    let ctr = base
+    let ctr = runtime
       .withEnvVariable("CI", "true")
       .withEnvVariable("MISE_YES", "1")
       .withEnvVariable("MISE_TRUSTED_CONFIG_PATHS", root)
@@ -81,13 +111,15 @@ type Mise {
       .withMountedDirectory(root, source(ws))
       .withWorkdir(root + "/" + dir)
     if (install) {
-      # Key the tools by platform: binaries for one do not run on another.
-      let platform = toString(ctr.platform)
+      # Tools are keyed by platform: binaries for one do not run on another.
+      let tools = cacheVolume("mise-tools-" + toString(ctr.platform))
+      # Installs into the shared volume take a file lock: a concurrent install
+      # would see another's partial install as complete.
       ctr
         .withEnvVariable("MISE_DATA_DIR", dataDir)
-        .withMountedCache(dataDir, cacheVolume("mise-data-" + platform))
         .withEnvVariable("PATH", dataDir + '/shims:${PATH}', expand: true)
-        .withExec(["mise", "install"])
+        .withMountedCache(dataDir, tools)
+        .withExec(["flock", dataDir + "/.install.lock", "mise", "install"])
     } else {
       ctr
         .withEnvVariable("MISE_TASK_RUN_AUTO_INSTALL", "false")
