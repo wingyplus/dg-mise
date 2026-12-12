@@ -31,6 +31,12 @@ type Mise {
   install: Boolean! = true
 
   """
+  Skip the hooks of the [hooks] table, such as postinstall, with mise's no_hooks
+  setting. A tool's own postinstall option still runs: mise cannot skip it.
+  """
+  noHooks: Boolean! = false
+
+  """
   Directory, relative to the workspace root, that mise runs in.
   """
   dir: String! = "."
@@ -106,6 +112,7 @@ type Mise {
       .withEnvVariable("CI", "true")
       .withEnvVariable("MISE_YES", "1")
       .withEnvVariable("MISE_TRUSTED_CONFIG_PATHS", root)
+      .withEnvVariable("MISE_NO_HOOKS", if (noHooks) { "1" } else { "0" })
       .withEnvVariable("MISE_CACHE_DIR", "/var/cache/mise")
       .withMountedCache("/var/cache/mise", cacheVolume("mise-cache"))
       .withMountedDirectory(root, source(ws))

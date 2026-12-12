@@ -169,6 +169,28 @@ type MiseTest {
   }
 
   """
+  The noHooks setting skips the [hooks] postinstall hook.
+  """
+  pub noHooksCheck: Void @check {
+    let ws = project(
+      ```toml
+      [tools]
+      jq = "1.7.1"
+
+      [hooks]
+      postinstall = "echo hooked"
+      ```,
+    )
+    let skipped = mise(noHooks: true).sandbox(ws)
+    let skippedOut = skipped.stdout + skipped.stderr
+    assert(!skippedOut.contains("hooked"), "noHooks should skip the postinstall hook: " + skippedOut)
+
+    let ran = mise.sandbox(ws)
+    let ranOut = ran.stdout + ran.stderr
+    assert(ranOut.contains("hooked"), "the postinstall hook should run by default: " + ranOut)
+  }
+
+  """
   With install disabled, mise neither installs the tools up front nor when the
   task runs.
   """
